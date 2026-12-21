@@ -39,7 +39,7 @@ chmod +x build.sh && ./build.sh
 
 ## Windows 版
 
-Windows 10 / 11 x64 原生单文件版（纯 C + Win32，零运行时依赖），使用说明与性能数据见 [windows/README.md](windows/README.md)。
+Windows 10 / 11 x64 原生单文件版：纯 C + Win32，单个 `MiniClock.exe` 仅 **121 KB**，私有内存约 **2.3 MB**，空闲 CPU **0.0%**，运行时仅依赖系统库。使用说明与性能详情见 [windows/README.md](windows/README.md)。
 
 ```bash
 bash windows/build.sh

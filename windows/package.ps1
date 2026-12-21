@@ -57,11 +57,31 @@ try {
         Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $stageDir 'LICENSE') -Force
     }
 
-    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
-        Remove-Item -LiteralPath $zipPath -Force
+    # Security software may briefly scan the freshly copied exe, making it
+    # locked while Compress-Archive reads it. Retry a few times.
+    $maxAttempts = 5
+    $packaged = $false
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+            Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+            $packaged = $true
+            break
+        }
+        catch {
+            $lastError = $_
+            if ($attempt -lt $maxAttempts) {
+                Write-Warning ("Compress-Archive attempt {0}/{1} failed ({2}); retrying in 500 ms." -f $attempt, $maxAttempts, $_.Exception.Message)
+                Start-Sleep -Milliseconds 500
+            }
+        }
     }
-
-    Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+    if (-not $packaged) {
+        throw "Compress-Archive failed after $maxAttempts attempts: $($lastError.Exception.Message)"
+    }
 }
 finally {
     if (Test-Path -LiteralPath $stageDir) {
