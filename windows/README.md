@@ -2,7 +2,7 @@
 
 超轻量级 Windows 桌面置顶翻页时钟，纯原生 C + Win32 API，单个 `MiniClock.exe`（约 121 KB）即可运行。
 
-> Windows 10 / 11 x64 · 单文件绿色版 · 无需安装 · 无 Electron / .NET / WebView2 运行时
+[**下载 MiniClock-win64-v1.1.0.zip**](https://github.com/Lebhoryi/MiniClock/releases/download/v1.1.0/MiniClock-win64-v1.1.0.zip) · Windows 10 / 11 x64 · 单文件绿色版 · 无需安装 · 无 Electron / .NET / WebView2 运行时
 
 ## 特点
 
