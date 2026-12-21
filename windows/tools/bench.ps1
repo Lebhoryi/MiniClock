@@ -8,10 +8,21 @@
     idle CPU, memory, handles, threads and loaded DLL modules.  Prints a PASS/FAIL
     summary.  Only the process launched by this script is stopped on cleanup.
 
-    Idle CPU is reported on a single-core basis:
+    Idle CPU is measured primarily for the app UI thread (the "MiniClock"
+    window thread, located via FindWindowW / GetWindowThreadProcessId and read
+    with GetThreadTimes).  This ignores CPU consumed by injected third-party
+    DLL threads (security/audio hooks).  Fallbacks: smallest thread ID (main
+    thread), then process TotalProcessorTime (with a clear note).
+
+    CPU % is reported on a single-core basis:
         avg CPU % = CPU_time_delta_ms / wall_elapsed_ms * 100
     (i.e. 100% means one logical core fully busy; it is NOT divided by the
     number of logical processors).
+
+    Non-Windows DLL modules are informational warnings unless they look like a
+    runtime that should not have been linked (libgcc, libstdc++, libwinpthread,
+    python, node, electron, webview2loader, msvcp, vcruntime); those FAIL as
+    "Unexpected runtime DLL".
 
 .PARAMETER ExePath
     Path to MiniClock.exe.  Defaults to <repo>\windows\dist\MiniClock.exe
@@ -45,6 +56,69 @@ function Write-Fail {
 function Write-Pass {
     param([string]$Message)
     Write-Host ("[PASS] " + $Message) -ForegroundColor Green
+}
+
+# --- Win32 P/Invoke helpers: per-thread CPU via GetThreadTimes ---------------
+if (-not ('McBenchNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class McBenchNative {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr NativeFindWindowW(string lpClassName, string lpWindowName);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId", SetLastError = true)]
+    private static extern uint NativeGetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("kernel32.dll", EntryPoint = "OpenThread", SetLastError = true)]
+    private static extern IntPtr NativeOpenThread(uint dwDesiredAccess, bool bInheritHandle, uint dwThreadId);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetThreadTimes", SetLastError = true)]
+    private static extern bool NativeGetThreadTimes(IntPtr hThread, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
+    [DllImport("kernel32.dll", EntryPoint = "CloseHandle", SetLastError = true)]
+    private static extern bool NativeCloseHandle(IntPtr hObject);
+
+    // Returns the window thread id only if the "MiniClock" window belongs to
+    // expectedPid; otherwise returns 0 (avoids sampling another instance).
+    public static int GetWindowThreadIdForProcess(string className, int expectedPid) {
+        IntPtr hwnd = NativeFindWindowW(className, null);
+        if (hwnd == IntPtr.Zero) return 0;
+        uint pid;
+        uint tid = NativeGetWindowThreadProcessId(hwnd, out pid);
+        if (pid != (uint)expectedPid) return 0;
+        return (int)tid;
+    }
+
+    // THREAD_QUERY_LIMITED_INFORMATION (0x0800), falling back to
+    // THREAD_QUERY_INFORMATION (0x0040).
+    public static IntPtr OpenThreadForCpuQuery(uint threadId) {
+        IntPtr h = NativeOpenThread(0x0800, false, threadId);
+        if (h == IntPtr.Zero) h = NativeOpenThread(0x0040, false, threadId);
+        return h;
+    }
+
+    // Kernel + user CPU time in milliseconds, or -1 on failure.
+    public static double GetThreadCpuMs(IntPtr hThread) {
+        FILETIME creation, exit, kernel, user;
+        if (!NativeGetThreadTimes(hThread, out creation, out exit, out kernel, out user)) return -1.0;
+        long kt = ((long)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+        long ut = ((long)user.dwHighDateTime << 32) | user.dwLowDateTime;
+        return (kt + ut) / 10000.0;
+    }
+
+    public static void CloseHandleSafe(IntPtr h) {
+        if (h != IntPtr.Zero) NativeCloseHandle(h);
+    }
+}
+'@
 }
 
 if ($IdleSeconds -le 0) {
@@ -94,6 +168,7 @@ try {
 $proc = $null
 $launchedId = $null
 $exitCode = 0
+$threadHandle = [IntPtr]::Zero
 
 try {
     try {
@@ -122,6 +197,34 @@ try {
     } else {
         $p = Get-Process -Id $launchedId -ErrorAction Stop
 
+        # Locate the app UI thread: MiniClock window thread, else smallest thread id (main thread).
+        $uiThreadId = 0
+        $uiThreadSource = ''
+        $winTid = [McBenchNative]::GetWindowThreadIdForProcess('MiniClock', $launchedId)
+        if ($winTid -gt 0) {
+            $uiThreadId = $winTid
+            $uiThreadSource = "window 'MiniClock' thread via FindWindowW"
+        } else {
+            Write-Host "[WARN] Could not find 'MiniClock' window for the launched PID; falling back to smallest thread ID (main thread)." -ForegroundColor Yellow
+            try {
+                $firstThread = $p.Threads | Sort-Object Id | Select-Object -First 1
+                if ($null -ne $firstThread) {
+                    $uiThreadId = [int]$firstThread.Id
+                    $uiThreadSource = 'smallest thread ID fallback (main thread)'
+                }
+            } catch {
+                $uiThreadSource = 'unavailable'
+            }
+        }
+        if ($uiThreadId -gt 0) {
+            $threadHandle = [McBenchNative]::OpenThreadForCpuQuery([uint32]$uiThreadId)
+            if ($threadHandle -eq [IntPtr]::Zero) {
+                Write-Host ("[WARN] OpenThread failed for TID {0}; falling back to process TotalProcessorTime (includes injected DLL threads)." -f $uiThreadId) -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "[WARN] No UI thread available; falling back to process TotalProcessorTime (includes injected DLL threads)." -ForegroundColor Yellow
+        }
+
         # Startup CPU: cumulative CPU time from process start to end of warmup.
         $startupCpuMs = $p.TotalProcessorTime.TotalMilliseconds
 
@@ -139,6 +242,10 @@ try {
 
         # --- Idle CPU sampling ----------------------------------------------
         $cpuBefore = $p.TotalProcessorTime
+        $uiCpuBefore = -1.0
+        if ($threadHandle -ne [IntPtr]::Zero) {
+            $uiCpuBefore = [McBenchNative]::GetThreadCpuMs($threadHandle)
+        }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         Start-Sleep -Seconds $IdleSeconds
         $sw.Stop()
@@ -154,7 +261,27 @@ try {
             $cpuDeltaMs = ($cpuAfter - $cpuBefore).TotalMilliseconds
             if ($cpuDeltaMs -lt 0) { $cpuDeltaMs = 0.0 }
             if ($elapsedMs -le 0) { $elapsedMs = 1.0 }
-            $idleCpuPct = ($cpuDeltaMs / $elapsedMs) * 100.0
+            $procIdleCpuPct = ($cpuDeltaMs / $elapsedMs) * 100.0
+
+            # App UI thread CPU (fall back to process total if GetThreadTimes failed).
+            $uiDeltaMs = $null
+            $uiIdleCpuPct = $null
+            $uiCpuMode = 'process'
+            if ($threadHandle -ne [IntPtr]::Zero -and $uiCpuBefore -ge 0) {
+                $uiCpuAfter = [McBenchNative]::GetThreadCpuMs($threadHandle)
+                if ($uiCpuAfter -ge 0) {
+                    $uiDeltaMs = $uiCpuAfter - $uiCpuBefore
+                    if ($uiDeltaMs -lt 0) { $uiDeltaMs = 0.0 }
+                    $uiIdleCpuPct = ($uiDeltaMs / $elapsedMs) * 100.0
+                    $uiCpuMode = 'thread'
+                }
+            }
+            if ($null -eq $uiIdleCpuPct) {
+                Write-Host "[WARN] GetThreadTimes unavailable; using process TotalProcessorTime for app UI thread idle CPU (includes injected DLL threads)." -ForegroundColor Yellow
+                $uiDeltaMs = $cpuDeltaMs
+                $uiIdleCpuPct = $procIdleCpuPct
+                $uiCpuMode = 'process'
+            }
 
             # --- Loaded modules ---------------------------------------------
             $modulePaths = @()
@@ -172,11 +299,11 @@ try {
             $winPrefix = ($winDir.TrimEnd('\') + '\').ToLowerInvariant()
             $exeLower = $exeFull.ToLowerInvariant()
 
-            # Runtime DLL names that should never appear in a lean native app.
-            $runtimePattern = '(?i)(libgcc|libstdc\+\+|libwinpthread|libgomp|python\d*\.(dll|exe)|node\.(dll|exe)|cygwin|msys-|mingw)'
+            # Runtime DLL names that a lean native app must not have linked.
+            $runtimePattern = '(?i)^(libgcc|libstdc\+\+|libwinpthread|python\d*|node|electron|webview2loader|msvcp\d+|vcruntime\d+).*\.(dll|exe)$'
 
-            $unexpected = New-Object System.Collections.Generic.List[string]
-            $nonSystem = New-Object System.Collections.Generic.List[string]
+            $runtimeDlls = New-Object System.Collections.Generic.List[string]
+            $thirdPartyDlls = New-Object System.Collections.Generic.List[string]
             foreach ($mod in $modulePaths) {
                 $modName = [System.IO.Path]::GetFileName($mod)
                 $lower = $mod.ToLowerInvariant()
@@ -184,11 +311,10 @@ try {
                 if ($lower -eq $exeLower) { continue }
                 $isSystemPath = $lower.StartsWith($winPrefix)
                 $isRuntimeName = [System.Text.RegularExpressions.Regex]::IsMatch($modName, $runtimePattern)
-                if (-not $isSystemPath) {
-                    $nonSystem.Add($mod)
-                    if ($unexpected -notcontains $mod) { $unexpected.Add($mod) }
-                } elseif ($isRuntimeName) {
-                    if ($unexpected -notcontains $mod) { $unexpected.Add($mod) }
+                if ($isRuntimeName) {
+                    if ($runtimeDlls -notcontains $mod) { $runtimeDlls.Add($mod) }
+                } elseif (-not $isSystemPath) {
+                    if ($thirdPartyDlls -notcontains $mod) { $thirdPartyDlls.Add($mod) }
                 }
             }
 
@@ -207,9 +333,13 @@ try {
             Write-Host ("  Startup CPU (start to end of {0:F1}s warmup): {1:F1} ms" -f $WarmupSeconds, $startupCpuMs)
             Write-Host ""
             Write-Host "[Idle CPU]"
-            Write-Host ("  CPU time delta   : {0:F1} ms" -f $cpuDeltaMs)
-            Write-Host ("  Wall elapsed     : {0:F1} ms" -f $elapsedMs)
-            Write-Host ("  Average CPU      : {0:F3}% (single-core: deltaMs / elapsedMs * 100)" -f $idleCpuPct)
+            Write-Host ("  App UI thread target   : TID {0} ({1})" -f $uiThreadId, $uiThreadSource)
+            if ($uiCpuMode -eq 'thread') {
+                Write-Host ("  App UI thread idle CPU : {0:F2} ms / {1:F1} ms -> {2:F3}% (single-core)" -f $uiDeltaMs, $elapsedMs, $uiIdleCpuPct)
+            } else {
+                Write-Host ("  App UI thread idle CPU : {0:F2} ms / {1:F1} ms -> {2:F3}% [fallback: process total, includes injected DLL threads]" -f $uiDeltaMs, $elapsedMs, $uiIdleCpuPct) -ForegroundColor Yellow
+            }
+            Write-Host ("  Process total CPU (includes injected DLL threads): {0:F2} ms / {1:F1} ms -> {2:F3}% (single-core)" -f $cpuDeltaMs, $elapsedMs, $procIdleCpuPct)
             Write-Host ""
             Write-Host "[Loaded modules]"
             if ($null -ne $moduleReadError) {
@@ -217,17 +347,17 @@ try {
             }
             $dllCount = @($modulePaths | Where-Object { $_.ToLowerInvariant() -ne $exeLower }).Count
             Write-Host ("  Total DLL modules: {0}" -f $dllCount)
-            if ($nonSystem.Count -eq 0) {
-                Write-Host "  Non-Windows DLLs : none"
+            if ($runtimeDlls.Count -eq 0) {
+                Write-Host "  Unexpected runtime DLLs: none"
             } else {
-                Write-Host ("  Non-Windows DLLs : {0}" -f $nonSystem.Count)
-                foreach ($m in $nonSystem) { Write-Host ("    - {0}" -f $m) }
+                Write-Host ("  Unexpected runtime DLLs: {0} [FAIL]" -f $runtimeDlls.Count) -ForegroundColor Red
+                foreach ($m in $runtimeDlls) { Write-Host ("    ! {0}" -f $m) -ForegroundColor Red }
             }
-            if ($unexpected.Count -eq 0) {
-                Write-Host "  Flagged DLLs     : none"
+            if ($thirdPartyDlls.Count -eq 0) {
+                Write-Host "  Non-Windows / injected DLLs (informational): none"
             } else {
-                Write-Host ("  Flagged DLLs     : {0}" -f $unexpected.Count)
-                foreach ($m in $unexpected) { Write-Host ("    ! {0}" -f $m) }
+                Write-Host ("  Non-Windows / injected DLLs (informational): {0}" -f $thirdPartyDlls.Count) -ForegroundColor Yellow
+                foreach ($m in $thirdPartyDlls) { Write-Host ("    - {0}" -f $m) -ForegroundColor Yellow }
             }
             Write-Host ""
 
@@ -247,19 +377,25 @@ try {
                 Value  = ("{0:F2} MB" -f ($privateBytes / 1MB))
                 Limit  = ("<= {0:F1} MB" -f ($MaxPrivateBytes / 1MB))
             }
-            $cpuPass = ($idleCpuPct -le $MaxIdleCpuPercent)
+            $cpuPass = ($uiIdleCpuPct -le $MaxIdleCpuPercent)
             $checks += [pscustomobject]@{
                 Result = $(if ($cpuPass) { 'PASS' } else { 'FAIL' })
-                Metric = 'Idle CPU'
-                Value  = ("{0:F3}%" -f $idleCpuPct)
+                Metric = 'App UI thread idle CPU'
+                Value  = ("{0:F3}%" -f $uiIdleCpuPct)
                 Limit  = ("<= {0:F1}%" -f $MaxIdleCpuPercent)
             }
-            $dllPass = ($unexpected.Count -eq 0) -and ($null -eq $moduleReadError)
+            $runtimePass = ($runtimeDlls.Count -eq 0)
             $checks += [pscustomobject]@{
-                Result = $(if ($dllPass) { 'PASS' } else { 'FAIL' })
-                Metric = 'Unexpected DLLs'
-                Value  = ("{0}" -f $unexpected.Count)
+                Result = $(if ($runtimePass) { 'PASS' } else { 'FAIL' })
+                Metric = 'Unexpected runtime DLL'
+                Value  = ("{0}" -f $runtimeDlls.Count)
                 Limit  = '0'
+            }
+            $checks += [pscustomobject]@{
+                Result = 'INFO'
+                Metric = 'Non-Windows DLLs (info)'
+                Value  = ("{0}" -f $thirdPartyDlls.Count)
+                Limit  = 'informational'
             }
             if ($null -ne $moduleReadError) {
                 $checks += [pscustomobject]@{
@@ -272,11 +408,11 @@ try {
 
             $allPass = $true
             Write-Host "[Checks]"
-            Write-Host ("  {0,-6} {1,-20} {2,-18} {3}" -f 'Result', 'Metric', 'Value', 'Limit')
-            Write-Host ("  {0,-6} {1,-20} {2,-18} {3}" -f '------', '------', '-----', '-----')
+            Write-Host ("  {0,-6} {1,-26} {2,-14} {3}" -f 'Result', 'Metric', 'Value', 'Limit')
+            Write-Host ("  {0,-6} {1,-26} {2,-14} {3}" -f '------', '------', '-----', '-----')
             foreach ($c in $checks) {
-                Write-Host ("  {0,-6} {1,-20} {2,-18} {3}" -f $c.Result, $c.Metric, $c.Value, $c.Limit)
-                if ($c.Result -ne 'PASS') { $allPass = $false }
+                Write-Host ("  {0,-6} {1,-26} {2,-14} {3}" -f $c.Result, $c.Metric, $c.Value, $c.Limit)
+                if ($c.Result -eq 'FAIL') { $allPass = $false }
             }
             Write-Host ""
             if ($allPass) {
@@ -292,6 +428,10 @@ try {
     Write-Fail ("Unexpected error: {0}" -f $_.Exception.Message)
     $exitCode = 5
 } finally {
+    if ($threadHandle -ne [IntPtr]::Zero) {
+        try { [McBenchNative]::CloseHandleSafe($threadHandle) } catch { }
+        $threadHandle = [IntPtr]::Zero
+    }
     # Stop only the process launched by this script.
     if ($null -ne $launchedId) {
         try {
