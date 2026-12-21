@@ -133,6 +133,9 @@ static void popup(void) {
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
     AppendMenuW(menu,0,QUIT,L"退出 MiniClock");
     menuOpen=TRUE;
+    // TrackPopupMenu needs a foreground owner for outside-click dismissal,
+    // especially when invoked from the notification area.
+    SetForegroundWindow(clockWindow);
     int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
                           p.x,p.y,0,clockWindow,NULL);
     menuOpen=FALSE;
