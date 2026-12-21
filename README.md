@@ -39,7 +39,7 @@ chmod +x build.sh && ./build.sh
 
 ## Windows 版
 
-[**下载 MiniClock-win64-v1.1.0.zip**](https://github.com/Lebhoryi/MiniClock/releases/download/v1.1.0/MiniClock-win64-v1.1.0.zip) · Windows 10 / 11 x64 原生单文件版：纯 C + Win32，单个 `MiniClock.exe` 仅 **121 KB**，私有内存 **2.0–2.1 MB**，空闲 CPU **0.0%**，运行时仅依赖系统库；渲染热路径优化后提速约 **8–15x** 且输出逐像素一致。使用说明与性能详情见 [windows/README.md](windows/README.md)。
+[**下载 MiniClock.exe (Windows)**](https://github.com/Lebhoryi/MiniClock/releases/download/v1.1.0/MiniClock.exe) · [zip 打包版](https://github.com/Lebhoryi/MiniClock/releases/download/v1.1.0/MiniClock-win64-v1.1.0.zip) · Windows 10 / 11 x64 原生单文件版：纯 C + Win32，单个 `MiniClock.exe` 仅 **121 KB**，私有内存 **2.0–2.1 MB**，空闲 CPU **0.0%**，运行时仅依赖系统库；渲染热路径优化后提速约 **8–15x** 且输出逐像素一致。使用说明与性能详情见 [windows/README.md](windows/README.md)。
 
 ```bash
 bash windows/build.sh
