@@ -61,25 +61,43 @@ powershell -ExecutionPolicy Bypass -File windows\package.ps1
 
 ## 性能
 
-设计目标：单个原生 Win32 可执行文件、纯 C 实现、隐藏秒数时仅在分钟边界唤醒、空闲 CPU 0%。实测环境：Windows 11 x64，2560×1440，96 DPI，隐藏秒数与显示秒数两种状态均已测量。
+设计目标：单个原生 Win32 可执行文件、纯 C 实现、隐藏秒数时仅在分钟边界唤醒、空闲 CPU 0%。实测环境：Windows 11 x64，2560×1440，96 DPI，中号常规字重，隐藏秒数（默认）与显示秒数两种状态均已测量（优化后主分支 `1521c41`）。
 
 | 指标 | 实测 | 说明 |
 | :--- | :--- | :--- |
 | 单文件体积 | **121.0 KB**（123,904 bytes） | 单文件自包含 exe，图标 + Manifest 已内嵌 |
-| 空闲内存（工作集 / 私有字节） | 隐藏秒数（默认）**12.4 MB / 2.26 MB**；显示秒数 **12.6 MB / 2.53 MB** | `WorkingSet64` / `PrivateMemorySize64` |
+| 空闲内存（隐藏秒数，默认） | 工作集 **~11.7 MB** / 私有字节 **2.00–2.10 MB** | `WorkingSet64` / `PrivateMemorySize64`，随系统注入 DLL 略有波动 |
+| 空闲内存（显示秒数） | 私有字节 **约 2.5 MB** | 多一张秒数图集与更宽的帧缓冲 |
 | 空闲 CPU（隐藏秒数） | **0.000%** | UI 线程 0.00 ms / 10 s 采样；进程总 CPU 同为 0.00 ms |
 | 空闲 CPU（显示秒数） | **0.000%** | 1 Hz 刷新，10 s 采样 0.00 ms |
-| 启动累计 CPU | **约 156 ms** | bench.ps1 3 s warmup 内测得；不同机器会波动 |
+| 启动开销 | 应用内部首帧构建 + 渲染 **~0.28 ms**；系统窗口创建耗时受本机安全软件钩子影响波动较大（本机 UI 线程启动 CPU 109–156 ms，非应用渲染开销） | `Rebuild` 与首帧渲染由 `bench_render.ps1` 单独测得 |
 | 运行时 DLL 依赖 | **仅系统库** | 无 libgcc / libstdc++ / UCRT 运行时或第三方运行时（测试机被系统安全 / 音频软件注入的 DLL 不计入） |
 | 唤醒频率 | 隐藏秒数：每分钟 1 次；显示秒数：每秒 1 次；熄屏 / 休眠挂起：0 | 分钟边界对齐的单次 `SetTimer` |
 
-> 注：`bench.ps1` 通过 `GetThreadTimes` 测量 UI 线程 CPU，并识别系统注入的 DLL；测试机曾出现安全软件注入线程占用 CPU 造成的误报，已通过隔离 UI 线程测量排除。
+> 注：`bench.ps1` 通过 `GetThreadTimes` 测量 UI 线程 CPU，并识别系统注入的 DLL；测试机曾出现安全软件注入线程占用 CPU 造成的误报，已通过隔离 UI 线程测量排除。启动累计 CPU 主要由系统在 `CreateWindowExW` / 进程创建阶段加载的安全软件钩子贡献，即使空窗口也存在，不能当作应用渲染成本。
 
 复现测量：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File windows\tools\bench.ps1
+powershell -ExecutionPolicy Bypass -File windows\tools\bench_render.ps1
 ```
+
+## 性能优化前后对比
+
+针对渲染与启动热路径做了一轮优化（基线 `35018bb` → 优化后 `1521c41`），所有帧输出保持逐像素一致：
+
+| 项目 | 优化前 | 优化后 | 提速 |
+| :--- | :--- | :--- | :--- |
+| 重建缓存（隐藏秒数） | 2.261 ms | 0.276 ms | 约 8.2x（匹配最优 1832 → 207 µs ≈ 8.9x） |
+| 重建缓存（显示秒数） | 3.608 ms | 0.376 ms | 约 9.6x（匹配最优 3341 → 264 µs ≈ 12.7x） |
+| 分钟刷新（render minute） | 80.8 µs | 8.0 µs | 约 10.1x（匹配最优 73.4 → 4.94 µs ≈ 14.9x） |
+| 秒刷新（render seconds-only） | 31.5 µs | 8.8 µs | 约 3.6x（匹配最优 38.3 → 6.49 µs ≈ 5.9x） |
+| 私有内存 | 2.37 MB | 2.10 MB | 约 -11% |
+| 空闲 CPU | 0.000% | 0.000% | 已到下限 |
+| 帧结果一致性 | — | 逐像素一致（FNV-1a 校验和 `724FA5CC` / `95FC176A` 不变） | 32 组参考 PNG diff 0，6080 次校验和一致 |
+
+> 说明：空闲 CPU 已经是 0%，exe 体积（含约 52 KB 内嵌图标资源）和内存受 Win32 PE 与窗口系统下限约束，单帧刷新耗时已接近 DIB 内存带宽与 `UpdateLayeredWindow` 系统调用下限，因此全指标 100x 不现实；本轮在可优化的渲染 / 启动热路径上取得最高约 15x 提速，并保持输出逐像素一致。
 
 ## 目录结构
 
@@ -93,7 +111,9 @@ windows/
 │   ├── generate_icon.py      # 生成 MiniClock.ico
 │   ├── verify_ico.py         # 校验 ico 尺寸与帧
 │   ├── make_res.py           # 纯 Python stdlib 生成含图标 / Manifest 的 COFF .rsrc 对象
-│   └── bench.ps1             # 性能测量脚本
+│   ├── render_bench.c        # 渲染器微基准（rebuild / render / 帧校验和）
+│   ├── bench.ps1             # 进程级性能测量脚本（体积、内存、CPU、DLL）
+│   └── bench_render.ps1      # 编译并运行 render_bench.c 的脚本
 ├── package.ps1               # 发布打包脚本（产出 windows/dist/MiniClock-win64-v<版本>.zip）
 ├── docs/PERFORMANCE.md       # 架构与性能实现说明
 └── README.md
