@@ -37,4 +37,15 @@
 chmod +x build.sh && ./build.sh
 ```
 
+## Windows 版
+
+Windows 10 / 11 x64 原生单文件版（纯 C + Win32，零运行时依赖），使用说明与性能数据见 [windows/README.md](windows/README.md)。
+
+```bash
+bash windows/build.sh
+# 或 Windows 下：windows\build.cmd
+```
+
+产物：`windows/dist/MiniClock.exe`。
+
 [MIT License](LICENSE)
