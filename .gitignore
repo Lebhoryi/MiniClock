@@ -1,3 +1,5 @@
 build/
+windows/build/
+windows/dist/
 *.dmg
 .DS_Store
